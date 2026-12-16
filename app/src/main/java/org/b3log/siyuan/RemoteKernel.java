@@ -36,7 +36,20 @@ import java.nio.charset.StandardCharsets;
  */
 public final class RemoteKernel {
 
+    /** verifyDetailed 的返回码 */
+    public static final int VERIFY_OK = 0;
+    public static final int VERIFY_AUTH_FAILED = 1;
+    public static final int VERIFY_NETWORK_ERROR = 2;
+
     private RemoteKernel() {
+    }
+
+    /** 根据 verifyDetailed 结果生成对应的错误提示 */
+    private static String failMessage(final int result, final String origin) {
+        if (result == VERIFY_NETWORK_ERROR) {
+            return "连接服务器失败，请检查网络或服务器地址（服务器：" + origin + "）";
+        }
+        return "授权码错误，请重新输入（服务器：" + origin + "）";
     }
 
     /**
@@ -62,7 +75,8 @@ public final class RemoteKernel {
                 new Thread(() -> {
                     // 只校验一次：这里校验成功后 cookie 已注入，直接 waitForServer，
                     // 不再走 connect() 里的重复校验（原来会 loginAuth 两次）。
-                    if (verify(origin, authCode)) {
+                    final int result = verifyDetailed(origin, authCode);
+                    if (result == VERIFY_OK) {
                         RemoteSettings.saveOrigin(origin);
                         RemoteAuth.saveAuthCode(activity, authCode);
                         main.post(() -> {
@@ -73,8 +87,8 @@ public final class RemoteKernel {
                     } else {
                         main.post(() -> {
                             dismiss.run(); // 关闭旧框再弹新的，避免叠加
-                            showLogin(activity, main, onReady,
-                                    "授权码错误，请重新输入（服务器：" + origin + "）");
+                            // 失败时保留刚输入的地址和授权码，用户不用重新输入
+                            showLogin(activity, main, onReady, failMessage(result, origin), origin, authCode);
                         });
                     }
                 }, "RemoteAuth").start();
@@ -90,11 +104,18 @@ public final class RemoteKernel {
     /** 弹出登录框（带错误提示） */
     private static void showLogin(final Activity activity, final Handler main, final Runnable onReady,
                                   final String message) {
-        main.post(() -> RemoteAuth.showLoginDialog(activity, message, new RemoteAuth.Callback() {
+        showLogin(activity, main, onReady, message, null, null);
+    }
+
+    /** 弹出登录框，带预填内容（登录失败重弹时保留用户刚才输入的地址与授权码） */
+    private static void showLogin(final Activity activity, final Handler main, final Runnable onReady,
+                                  final String message, final String prefillOrigin, final String prefillCode) {
+        main.post(() -> RemoteAuth.showLoginDialog(activity, message, prefillOrigin, prefillCode, new RemoteAuth.Callback() {
             @Override
             public void onSubmit(final String origin, final String authCode, final Runnable dismiss) {
                 new Thread(() -> {
-                    if (verify(origin, authCode)) {
+                    final int result = verifyDetailed(origin, authCode);
+                    if (result == VERIFY_OK) {
                         RemoteSettings.saveOrigin(origin);
                         RemoteAuth.saveAuthCode(activity, authCode);
                         main.post(dismiss); // 关闭登录框
@@ -102,8 +123,7 @@ public final class RemoteKernel {
                     } else {
                         main.post(() -> {
                             dismiss.run(); // 关闭旧框再弹新的
-                            showLogin(activity, main, onReady,
-                                    "授权码错误，请重新输入（服务器：" + origin + "）");
+                            showLogin(activity, main, onReady, failMessage(result, origin), origin, authCode);
                         });
                     }
                 }, "RemoteAuth").start();
@@ -124,12 +144,16 @@ public final class RemoteKernel {
     private static void connect(final Activity activity, final Handler main, final String origin,
                                 final String authCode, final Runnable onReady, final boolean reAuthOnFail) {
         new Thread(() -> {
-            if (!verify(origin, authCode)) {
-                Log.w("remote", "auth failed with saved code, origin=" + origin);
+            final int result = verifyDetailed(origin, authCode);
+            if (result != VERIFY_OK) {
+                Log.w("remote", "verify failed with saved info, result=" + result + ", origin=" + origin);
                 if (reAuthOnFail) {
-                    RemoteAuth.clearAuthCode(activity);
-                    showLogin(activity, main, onReady,
-                            "登录已失效或服务器地址已变更，请重新输入（当前：" + origin + "）");
+                    if (result == VERIFY_AUTH_FAILED) {
+                        // 授权码确实失效：清除已保存的授权码后要求重新登录
+                        RemoteAuth.clearAuthCode(activity);
+                    }
+                    // 网络/服务器异常（如 502）时不清除已保存的授权码，只提示重试并保留输入
+                    showLogin(activity, main, onReady, failMessage(result, origin), origin, authCode);
                 }
                 return;
             }
@@ -149,6 +173,14 @@ public final class RemoteKernel {
      * 向指定服务器校验授权码，成功则把 siyuan cookie 注入 WebView CookieManager。
      */
     public static boolean verify(final String origin, final String authCode) {
+        return verifyDetailed(origin, authCode) == VERIFY_OK;
+    }
+
+    /**
+     * 同 verify，但返回具体结果：VERIFY_OK / VERIFY_AUTH_FAILED / VERIFY_NETWORK_ERROR。
+     * 区分“授权码错误”和“网络/服务器异常”（如反向代理 502），避免把 502 误报成授权码错误。
+     */
+    public static int verifyDetailed(final String origin, final String authCode) {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(origin + "/api/system/loginAuth").openConnection();
@@ -168,18 +200,27 @@ public final class RemoteKernel {
             final String setCookie = conn.getHeaderField("Set-Cookie");
             Log.i("remote-auth", "origin=" + origin + " login code=" + code
                     + " cookie=" + (null == setCookie ? "null" : setCookie.split(";")[0]));
-            if (code == 200 && null != setCookie && !setCookie.isEmpty()) {
-                final String cookie = setCookie.split(";")[0]; // siyuan=xxxxx
-                final android.webkit.CookieManager cm = android.webkit.CookieManager.getInstance();
-                cm.setCookie(origin, cookie);
-                cm.flush();
-                Log.i("remote-auth", "auth cookie injected for " + origin);
-                return true;
+            if (code == 200) {
+                if (null != setCookie && !setCookie.isEmpty()) {
+                    final String cookie = setCookie.split(";")[0]; // siyuan=xxxxx
+                    final android.webkit.CookieManager cm = android.webkit.CookieManager.getInstance();
+                    cm.setCookie(origin, cookie);
+                    cm.flush();
+                    Log.i("remote-auth", "auth cookie injected for " + origin);
+                    return VERIFY_OK;
+                }
+                // 服务器 200 但没发 cookie：授权码不对
+                return VERIFY_AUTH_FAILED;
             }
-            return false;
+            if (code >= 400 && code < 500) {
+                // 4xx：授权码/地址问题
+                return VERIFY_AUTH_FAILED;
+            }
+            // 5xx 等：服务器或网络异常（例如反向代理 502）
+            return VERIFY_NETWORK_ERROR;
         } catch (final Exception e) {
             Utils.logError("remote-auth", "authenticate failed for " + origin, e);
-            return false;
+            return VERIFY_NETWORK_ERROR;
         } finally {
             if (null != conn) {
                 conn.disconnect();

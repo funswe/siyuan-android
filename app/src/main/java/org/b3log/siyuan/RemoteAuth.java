@@ -64,6 +64,16 @@ public final class RemoteAuth {
      * @param message 提示信息，null 时用默认提示
      */
     public static void showLoginDialog(final Context context, final String message, final Callback callback) {
+        showLoginDialog(context, message, null, null, callback);
+    }
+
+    /**
+     * 带预填内容的登录对话框。登录失败后重新弹框时用 prefillOrigin/prefillCode
+     * 保留用户刚才输入的内容，避免重新输入。
+     */
+    public static void showLoginDialog(final Context context, final String message,
+                                       final String prefillOrigin, final String prefillCode,
+                                       final Callback callback) {
         final int pad = 24;
 
         // 服务器地址输入框
@@ -77,10 +87,12 @@ public final class RemoteAuth {
         urlInput.setSingleLine(true);
         urlInput.setPadding(pad, 4, pad, 16);
         // 不预填默认地址：APK 里不携带任何默认服务器地址。
-        // 仅当本机曾保存过地址（重新登录场景）时才回填，方便用户修改。
+        // 仅当本机曾保存过地址（重新登录场景）或调用方传入上次输入时才回填。
         final android.content.SharedPreferences sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
         final String savedOrigin = sp.getString(KEY_ORIGIN, "");
-        if (!savedOrigin.isEmpty()) {
+        if (null != prefillOrigin && !prefillOrigin.isEmpty()) {
+            urlInput.setText(prefillOrigin);
+        } else if (!savedOrigin.isEmpty()) {
             urlInput.setText(savedOrigin);
         }
 
@@ -94,7 +106,12 @@ public final class RemoteAuth {
         codeInput.setHint("服务器端设置的访问授权码");
         codeInput.setSingleLine(true);
         codeInput.setPadding(pad, 4, pad, 8);
-        codeInput.setText(RemoteAuth.getAuthCode(context)); // 预填已保存的授权码
+        // 登录失败重弹时保留刚才输入的授权码；否则回填已保存的授权码
+        if (null != prefillCode && !prefillCode.isEmpty()) {
+            codeInput.setText(prefillCode);
+        } else {
+            codeInput.setText(RemoteAuth.getAuthCode(context));
+        }
 
         final LinearLayout container = new LinearLayout(context);
         container.setOrientation(LinearLayout.VERTICAL);
